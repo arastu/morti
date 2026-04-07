@@ -1,6 +1,6 @@
 # morti
 
-**OpenConnect VPN manager for macOS** — auto-reconnects, generates TOTP codes, and runs silently in the background.
+**Forticlient VPN manager for macOS** — auto-reconnects, generates TOTP codes, and runs silently in the background.
 
 ![macOS](https://img.shields.io/badge/macOS-Apple_Silicon-black?logo=apple)
 ![Shell](https://img.shields.io/badge/shell-zsh-informational)
