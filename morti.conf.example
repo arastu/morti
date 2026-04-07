@@ -1,0 +1,36 @@
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ~/.morti.conf — OpenConnect VPN Configuration
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Permissions MUST be 600:  chmod 600 ~/.morti.conf
+
+# ── Required ──────────────────────────────
+MORTI_SERVER="vpn.example.com:443"
+MORTI_USERNAME="john.doe"
+MORTI_PASSWORD="MyS3cur3P@ssw0rd"
+
+# ── OTP / TOTP ────────────────────────────
+# Option A: Provide your TOTP base32 secret directly.
+#           Works with oathtool or the built-in Python fallback.
+MORTI_TOTP_SECRET="JBSWY3DPEHPK3PXP"
+
+# Option B: Use a custom shell command that prints the OTP.
+#           This takes priority over MORTI_TOTP_SECRET if set.
+# MORTI_TOTP_CMD="totp-cli generate my-namespace my-account"
+
+# Option C: If using totp-cli without a custom command,
+#           set namespace + account and the script calls it for you.
+# MORTI_TOTP_NAMESPACE="work"
+# MORTI_TOTP_ACCOUNT="vpn"
+
+# ── Optional ──────────────────────────────
+# Pin the server certificate to avoid trust prompts:
+# MORTI_SERVERCERT="pin-sha256:ABCdef1234567890ABCdef1234567890ABCdef12345="
+
+# Authentication realm / group (if your server requires it):
+# MORTI_REALM="employees"
+
+# Internal IP to ping for connectivity checks:
+# MORTI_PING_HOST="10.0.0.1"
+
+# Any additional openconnect flags:
+# MORTI_EXTRA_ARGS="--no-dtls --disable-ipv6"
