@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/arastu/morti/main/install.sh | bash
 
 That's it. The installer handles dependencies, copies the script, and hooks into your `~/.zshrc`.
 
-> **Then:** edit `~/.morti.conf` with your VPN credentials, reload your shell (`source ~/.zshrc`), and run `morti`.
+> **Then:** edit `~/.morti.conf` with your VPN credentials, reload your shell (`source ~/.zshrc`), and run `morti connect`.
 
 ---
 
@@ -26,7 +26,7 @@ That's it. The installer handles dependencies, copies the script, and hooks into
 - **Auto-generates TOTP codes** from your secret (no manual copy-paste)
 - **Monitors the tunnel** every 30 seconds and reconnects on drop
 - Sends **macOS notifications** on connect/disconnect
-- Runs entirely in the background — one command to connect, one to stop
+- Runs entirely in the background — one command to connect, one to disconnect
 
 ---
 
@@ -34,8 +34,8 @@ That's it. The installer handles dependencies, copies the script, and hooks into
 
 | Command           | What it does                                      |
 | ----------------- | ------------------------------------------------- |
-| `morti`           | Connect and start the background monitor          |
-| `morti stop`      | Disconnect and kill the monitor                   |
+| `morti connect`   | Connect and start the background monitor          |
+| `morti disconnect`| Disconnect and kill the monitor                   |
 | `morti status`    | Show connection status, PID, uptime, monitor info |
 | `morti reconnect` | Stop then reconnect fresh                         |
 | `morti debug`     | Connect in the foreground with full verbose output|
@@ -119,7 +119,7 @@ yourusername ALL=(ALL) NOPASSWD: /bin/kill
 ## How It Works
 
 ```
-morti
+morti connect
   │
   ├─ Load & validate ~/.morti.conf
   ├─ Generate fresh TOTP (oathtool → totp-cli → python3 fallback)
@@ -178,7 +178,7 @@ bash uninstall.sh
 **Tunnel up but no traffic**
 → Set `MORTI_PING_HOST` to an internal IP — the monitor will detect the dead tunnel and reconnect.
 
-**`morti stop` doesn't kill the monitor**
+**`morti disconnect` doesn't kill the monitor**
 → Check `morti status` for the monitor PID, then `kill <PID>`. Remove stale file: `rm ~/.morti.monitor.pid`
 
 ---

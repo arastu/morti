@@ -5,9 +5,9 @@
 #
 # Usage:
 #   source ~/.morti.sh
-#   morti          # Connect to VPN
+#   morti connect  # Connect to VPN
 #   morti debug      # Connect foreground with full verbose output
-#   morti stop       # Disconnect from VPN
+#   morti disconnect # Disconnect from VPN
 #   morti status     # Check connection status
 #   morti logs       # Tail the log file
 #
@@ -23,6 +23,7 @@ MORTI_MONITOR_INTERVAL="${MORTI_MONITOR_INTERVAL:-30}"
 MORTI_OPENCONNECT_PATH="${MORTI_OPENCONNECT_PATH:-/opt/homebrew/bin/openconnect}"
 _MORTI_DEBUG=0
 _MORTI_MONITOR_PIDFILE="${HOME}/.morti.monitor.pid"
+_MORTI_OPENCONNECT_PIDFILE="${HOME}/.morti.openconnect.pid"
 
 # ── Helper Functions ─────────────────────────────────────────────────────────
 
@@ -45,6 +46,32 @@ _morti_notify() {
     local title="$1"
     local message="$2"
     terminal-notifier -title "$1" -message "$2" -appIcon "/System/Applications/Utilities/Terminal.app/Contents/Resources/Terminal.icns" 2>/dev/null
+}
+
+_morti_get_openconnect_pid() {
+    local pid=""
+
+    if [[ -f "$_MORTI_OPENCONNECT_PIDFILE" ]]; then
+        pid="$(<"$_MORTI_OPENCONNECT_PIDFILE")"
+    fi
+
+    [[ "$pid" == <-> ]] || {
+        rm -f "$_MORTI_OPENCONNECT_PIDFILE"
+        return 1
+    }
+
+    if ! ps -p "$pid" -o comm= 2>/dev/null | grep -q 'openconnect'; then
+        rm -f "$_MORTI_OPENCONNECT_PIDFILE"
+        return 1
+    fi
+
+    echo "$pid"
+}
+
+_morti_list_managed_openconnect_pids() {
+    ps -ax -o pid=,command= 2>/dev/null | awk -v pidfile="$_MORTI_OPENCONNECT_PIDFILE" -v binary="$MORTI_OPENCONNECT_PATH" '
+        index($0, binary) && index($0, "--pid-file " pidfile) { print $1 }
+    '
 }
 
 _morti_load_config() {
@@ -113,25 +140,57 @@ print(f'{code:06d}')
 }
 
 _morti_kill_existing() {
-    local pids
-    pids="$(pgrep -f openconnect 2>/dev/null)"
-    if [[ -n "$pids" ]]; then
-        _morti_log "INFO" "Terminating existing OpenConnect processes: $pids"
-        echo "$pids" | xargs sudo kill -SIGINT 2>/dev/null
-        sleep 2
-        # Force kill any survivors
-        pids="$(pgrep -f openconnect 2>/dev/null)"
-        if [[ -n "$pids" ]]; then
-            echo "$pids" | xargs sudo kill -9 2>/dev/null
-            sleep 1
-        fi
-        _morti_log "INFO" "Existing processes terminated"
+    local pid
+    local pids=()
+
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] && pids+=("$pid")
+    done < <(_morti_list_managed_openconnect_pids)
+
+    if (( ${#pids[@]} == 0 )); then
+        pid="$(_morti_get_openconnect_pid)" || return 0
+        pids=("$pid")
     fi
+
+    _morti_log "INFO" "Terminating managed OpenConnect processes: ${pids[*]}"
+
+    for pid in "${pids[@]}"; do
+        if ps -p "$pid" >/dev/null 2>&1 && ! sudo kill -SIGINT "$pid" 2>/dev/null; then
+            _morti_log "ERROR" "Failed to signal OpenConnect process $pid"
+            return 1
+        fi
+    done
+
+    sleep 2
+
+    for pid in "${pids[@]}"; do
+        if ps -p "$pid" >/dev/null 2>&1; then
+            if ! sudo kill -9 "$pid" 2>/dev/null; then
+                _morti_log "ERROR" "Failed to force-kill OpenConnect process $pid"
+                return 1
+            fi
+        fi
+    done
+
+    sleep 1
+
+    for pid in "${pids[@]}"; do
+        if ps -p "$pid" >/dev/null 2>&1; then
+            _morti_log "ERROR" "OpenConnect process $pid is still running"
+            return 1
+        fi
+    done
+
+    rm -f "$_MORTI_OPENCONNECT_PIDFILE"
+    _morti_log "INFO" "Managed OpenConnect processes terminated"
 }
 
 _morti_is_connected() {
+    local pid
+    pid="$(_morti_get_openconnect_pid)" || return 1
+
     # Check 1: OpenConnect process is running
-    if ! pgrep -f openconnect &>/dev/null; then
+    if ! ps -p "$pid" >/dev/null 2>&1; then
         return 1
     fi
     # Check 2: utun interface exists (VPN tunnel on macOS)
@@ -150,6 +209,11 @@ _morti_is_connected() {
 _morti_connect_once() {
     _morti_load_config || return 1
 
+    if [[ ! -x "$MORTI_OPENCONNECT_PATH" ]]; then
+        _morti_log "ERROR" "OpenConnect binary not found or not executable: $MORTI_OPENCONNECT_PATH"
+        return 1
+    fi
+
     local otp
     otp="$(_morti_generate_otp)" || return 1
 
@@ -159,7 +223,7 @@ _morti_connect_once() {
         _morti_log "INFO" "Generated OTP: ${otp:0:2}****"
     fi
 
-    _morti_kill_existing
+    _morti_kill_existing || return 1
 
     # Ensure the server URL has https:// prefix
     local server_url="$MORTI_SERVER"
@@ -185,6 +249,7 @@ _morti_connect_once() {
                 --protocol=fortinet \
                 -u "$MORTI_USERNAME" \
                 --passwd-on-stdin \
+                --pid-file "$_MORTI_OPENCONNECT_PIDFILE" \
                 -v -v -v \
                 ${extra_flags[@]} \
                 "$server_url" <<MORTI_CREDS
@@ -196,6 +261,7 @@ MORTI_CREDS
         local rc=${pipestatus[1]:-$?}
 
         if [[ $rc -ne 0 ]]; then
+            _morti_kill_existing >/dev/null 2>&1 || true
             _morti_log "ERROR" "VPN connection failed (exit code: $rc)"
             _morti_notify "VPN Failed ❌" "Could not connect to $MORTI_SERVER"
             return 1
@@ -210,6 +276,7 @@ MORTI_CREDS
         --protocol=fortinet \
         -u "$MORTI_USERNAME" \
         --passwd-on-stdin \
+        --pid-file "$_MORTI_OPENCONNECT_PIDFILE" \
         --background \
         ${extra_flags[@]} \
         "$server_url" \
@@ -228,6 +295,7 @@ MORTI_CREDS
         _morti_notify "VPN Connected ✅" "Connected to $MORTI_SERVER"
         return 0
     else
+        _morti_kill_existing >/dev/null 2>&1 || true
         _morti_log "ERROR" "VPN connection failed (exit code: $rc)"
         _morti_notify "VPN Failed ❌" "Could not connect to $MORTI_SERVER"
         return 1
@@ -283,7 +351,7 @@ _morti_stop() {
     if [[ -f "$_MORTI_MONITOR_PIDFILE" ]]; then
         local monitor_pid
         monitor_pid="$(cat "$_MORTI_MONITOR_PIDFILE" 2>/dev/null)"
-        if [[ -n "$monitor_pid" ]]; then
+        if [[ "$monitor_pid" == <-> && "$monitor_pid" -gt 1 ]]; then
             # Kill child processes first (e.g. sleep, openconnect spawned by retries)
             pkill -P "$monitor_pid" 2>/dev/null
             # Kill the monitor subshell itself
@@ -295,22 +363,33 @@ _morti_stop() {
             kill -9 "$monitor_pid" 2>/dev/null
             pkill -9 -P "$monitor_pid" 2>/dev/null
             _morti_log "INFO" "Monitor process ($monitor_pid) stopped"
+        elif [[ -n "$monitor_pid" ]]; then
+            _morti_log "WARN" "Ignoring invalid monitor PID file contents: $monitor_pid"
         fi
         rm -f "$_MORTI_MONITOR_PIDFILE"
     fi
 
     # Now kill OpenConnect
-    _morti_kill_existing
+    if ! _morti_kill_existing; then
+        _morti_log "ERROR" "VPN disconnect failed"
+        _morti_notify "VPN Disconnect Failed ❌" "Could not stop managed OpenConnect session"
+        return 1
+    fi
+
     _morti_log "INFO" "VPN disconnected"
     _morti_notify "VPN Disconnected 🔌" "OpenConnect VPN has been stopped"
 }
 
 _morti_status() {
+    local openconnect_pid=""
+
+    openconnect_pid="$(_morti_get_openconnect_pid)" || true
+
     if _morti_is_connected; then
         echo "\033[0;32m● VPN is CONNECTED\033[0m"
         echo "  Server  : ${MORTI_SERVER:-unknown}"
-        echo "  PID     : $(pgrep -f openconnect 2>/dev/null || echo 'n/a')"
-        echo "  Uptime  : $(ps -o etime= -p "$(pgrep -f openconnect | head -1)" 2>/dev/null | xargs)"
+        echo "  PID     : ${openconnect_pid:-n/a}"
+        echo "  Uptime  : $(ps -o etime= -p "$openconnect_pid" 2>/dev/null | xargs)"
     else
         echo "\033[0;31m○ VPN is DISCONNECTED\033[0m"
     fi
@@ -375,9 +454,13 @@ morti() {
         connect|up)
             _MORTI_DEBUG=0
             _morti_load_config || return 1
-            _morti_connect_with_retry && _morti_monitor &
-            echo $! > "$_MORTI_MONITOR_PIDFILE"
-            _morti_log "INFO" "Background monitor started (PID $!)"
+            if _morti_connect_with_retry; then
+                _morti_monitor &!
+                echo $! > "$_MORTI_MONITOR_PIDFILE"
+                _morti_log "INFO" "Background monitor started (PID $!)"
+            else
+                return 1
+            fi
             ;;
         debug)
             _MORTI_DEBUG=1
@@ -397,12 +480,16 @@ morti() {
             sleep 2
             _MORTI_DEBUG=0
             _morti_load_config || return 1
-            _morti_connect_with_retry && _morti_monitor &
-            echo $! > "$_MORTI_MONITOR_PIDFILE"
-            _morti_log "INFO" "Background monitor started (PID $!)"
+            if _morti_connect_with_retry; then
+                _morti_monitor &!
+                echo $! > "$_MORTI_MONITOR_PIDFILE"
+                _morti_log "INFO" "Background monitor started (PID $!)"
+            else
+                return 1
+            fi
             ;;
         status)
-            _morti_load_config 2>/dev/null
+            _morti_load_config >/dev/null 2>&1
             _morti_status
             ;;
         logs)
@@ -416,9 +503,9 @@ morti() {
 ┌─────────────────────────────────────────────┐
 │  morti — OpenConnect VPN Manager (Fortinet)    │
 ├─────────────────────────────────────────────┤
-│  morti              Connect + auto-monitor     │
+│  morti connect      Connect + auto-monitor     │
 │  morti debug        Connect foreground verbose │
-│  morti stop         Disconnect from VPN        │
+│  morti disconnect   Disconnect from VPN        │
 │  morti reconnect    Restart the connection     │
 │  morti status       Show connection status     │
 │  morti logs         Tail the log file          │

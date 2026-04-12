@@ -124,7 +124,7 @@ main() {
   echo ""
   echo -e "  ${BOLD}3.${RESET} Reload your shell and connect:"
   echo "       source ~/.zshrc"
-  echo "       morti"
+  echo "       morti connect"
   echo ""
 }
 

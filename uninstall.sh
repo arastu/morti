@@ -13,8 +13,8 @@ echo -e "${BOLD}morti — uninstaller${RESET}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
-# Stop VPN if running
-if pgrep -f openconnect &>/dev/null; then
+# Stop VPN if this install is managing a session
+if [[ -f "$HOME/.morti.sh" && ( -f "$HOME/.morti.openconnect.pid" || -f "$HOME/.morti.monitor.pid" ) ]]; then
   warn "VPN is currently connected — stopping..."
   # shellcheck disable=SC1090
   source "$HOME/.morti.sh" 2>/dev/null && morti stop 2>/dev/null || true
@@ -28,6 +28,7 @@ fi
 
 # Remove monitor PID file
 [[ -f "$HOME/.morti.monitor.pid" ]] && rm "$HOME/.morti.monitor.pid" && info "Removed ~/.morti.monitor.pid"
+[[ -f "$HOME/.morti.openconnect.pid" ]] && rm "$HOME/.morti.openconnect.pid" && info "Removed ~/.morti.openconnect.pid"
 
 # Optionally remove config
 if [[ -f "$HOME/.morti.conf" ]]; then
