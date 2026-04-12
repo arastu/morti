@@ -139,6 +139,10 @@ print(f'{code:06d}')
     echo "$otp"
 }
 
+_morti_otp_remaining_seconds() {
+    echo $((30 - ($(date +%s) % 30)))
+}
+
 _morti_kill_existing() {
     local pid
     local pids=()
@@ -216,11 +220,13 @@ _morti_connect_once() {
 
     local otp
     otp="$(_morti_generate_otp)" || return 1
+    local otp_remaining
+    otp_remaining="$(_morti_otp_remaining_seconds)"
 
     if (( _MORTI_DEBUG )); then
-        _morti_log "DEBUG" "Generated OTP: $otp"
+        _morti_log "DEBUG" "Generated OTP: $otp (${otp_remaining}s remaining)"
     else
-        _morti_log "INFO" "Generated OTP: ${otp:0:2}****"
+        _morti_log "INFO" "Generated OTP: ${otp:0:2}**** (${otp_remaining}s remaining)"
     fi
 
     _morti_kill_existing || return 1
