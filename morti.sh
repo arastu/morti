@@ -333,7 +333,12 @@ _morti_connect_with_retry() {
 
 _morti_monitor() {
     # Clean up PID file on exit
-    trap 'rm -f "$_MORTI_MONITOR_PIDFILE"; _morti_log "INFO" "Monitor exiting"; exit 0' INT TERM HUP EXIT
+    trap '
+        trap - INT TERM HUP EXIT
+        rm -f "$_MORTI_MONITOR_PIDFILE"
+        _morti_log "INFO" "Monitor exiting"
+        exit 0
+    ' INT TERM HUP EXIT
 
     _morti_log "INFO" "Starting connection monitor (interval: ${MORTI_MONITOR_INTERVAL}s)"
     _morti_notify "VPN Monitor 🔄" "Monitoring connection to $MORTI_SERVER"
