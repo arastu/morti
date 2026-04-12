@@ -7,15 +7,20 @@
 MORTI_SERVER="vpn.example.com:443"
 MORTI_USERNAME="john.doe"
 MORTI_PASSWORD="MyS3cur3P@ssw0rd"
+# MORTI_PASSWORD_CMD="security find-generic-password -w -a john.doe -s morti-vpn-password"
+# MORTI_PASSWORD_CMD="op item get 'Fortinet VPN' --fields label=password"
 
 # ── OTP / TOTP ────────────────────────────
 # Option A: Provide your TOTP base32 secret directly.
 #           Works with oathtool or the built-in Python fallback.
 MORTI_TOTP_SECRET="JBSWY3DPEHPK3PXP"
+# MORTI_TOTP_SECRET_CMD="security find-generic-password -w -a john.doe -s morti-vpn-totp-secret"
+# MORTI_TOTP_SECRET_CMD="op item get 'Fortinet VPN' --fields label=totp_secret"
 
 # Option B: Use a custom shell command that prints the OTP.
 #           This takes priority over MORTI_TOTP_SECRET if set.
 # MORTI_TOTP_CMD="totp-cli generate my-namespace my-account"
+# MORTI_TOTP_CMD="op item get 'Fortinet VPN' --otp"
 
 # Option C: If using totp-cli without a custom command,
 #           set namespace + account and the script calls it for you.

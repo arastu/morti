@@ -95,8 +95,8 @@ _morti_load_config() {
     local missing=()
     [[ -z "$MORTI_SERVER"    ]] && missing+=("MORTI_SERVER")
     [[ -z "$MORTI_USERNAME"  ]] && missing+=("MORTI_USERNAME")
-    [[ -z "$MORTI_PASSWORD"  ]] && missing+=("MORTI_PASSWORD")
-    [[ -z "$MORTI_TOTP_SECRET" && -z "$MORTI_TOTP_CMD" ]] && missing+=("MORTI_TOTP_SECRET or MORTI_TOTP_CMD")
+    [[ -z "$MORTI_PASSWORD" && -z "$MORTI_PASSWORD_CMD" ]] && missing+=("MORTI_PASSWORD or MORTI_PASSWORD_CMD")
+    [[ -z "$MORTI_TOTP_SECRET" && -z "$MORTI_TOTP_SECRET_CMD" && -z "$MORTI_TOTP_CMD" ]] && missing+=("MORTI_TOTP_SECRET or MORTI_TOTP_SECRET_CMD or MORTI_TOTP_CMD")
 
     if (( ${#missing[@]} > 0 )); then
         _morti_log "ERROR" "Missing config values: ${missing[*]}"
@@ -106,34 +106,79 @@ _morti_load_config() {
     return 0
 }
 
+_morti_run_secret_cmd() {
+    local label="$1"
+    local cmd="$2"
+    local value=""
+
+    value="$(eval "$cmd" 2>/dev/null)"
+    value="${value%%$'\n'}"
+
+    if [[ -z "$value" ]]; then
+        _morti_log "ERROR" "Failed to retrieve $label"
+        return 1
+    fi
+
+    echo "$value"
+}
+
+_morti_get_password() {
+    if [[ -n "$MORTI_PASSWORD_CMD" ]]; then
+        _morti_run_secret_cmd "password from MORTI_PASSWORD_CMD" "$MORTI_PASSWORD_CMD"
+    elif [[ -n "$MORTI_PASSWORD" ]]; then
+        echo "$MORTI_PASSWORD"
+    else
+        _morti_log "ERROR" "VPN password is not configured"
+        return 1
+    fi
+}
+
 _morti_generate_otp() {
     local otp=""
 
     # Method 1: Custom command defined in config (highest priority)
     if [[ -n "$MORTI_TOTP_CMD" ]]; then
-        otp="$(eval "$MORTI_TOTP_CMD" 2>/dev/null)"
+        otp="$(_morti_run_secret_cmd "OTP from MORTI_TOTP_CMD" "$MORTI_TOTP_CMD")" || return 1
+    elif [[ -n "$MORTI_TOTP_SECRET_CMD" ]]; then
+        local resolved_totp_secret
+        resolved_totp_secret="$(_morti_run_secret_cmd "TOTP secret from MORTI_TOTP_SECRET_CMD" "$MORTI_TOTP_SECRET_CMD")" || return 1
+        otp="$(_morti_generate_otp_from_secret "$resolved_totp_secret")" || return 1
     # Method 2: oathtool (homebrew)
-    elif command -v oathtool &>/dev/null; then
-        otp="$(oathtool --totp --base32 "$MORTI_TOTP_SECRET" 2>/dev/null)"
-    # Method 3: totp-cli (homebrew)
-    elif command -v totp-cli &>/dev/null; then
+    elif [[ -n "$MORTI_TOTP_SECRET" ]]; then
+        otp="$(_morti_generate_otp_from_secret "$MORTI_TOTP_SECRET")" || return 1
+    # Method 4: totp-cli (homebrew)
+    elif command -v totp-cli &>/dev/null && [[ -n "$MORTI_TOTP_NAMESPACE" && -n "$MORTI_TOTP_ACCOUNT" ]]; then
         otp="$(totp-cli generate "$MORTI_TOTP_NAMESPACE" "$MORTI_TOTP_ACCOUNT" 2>/dev/null)"
-    # Method 4: Python fallback (always available on macOS)
+    # Method 5: no valid TOTP config
+    else
+        _morti_log "ERROR" "No valid TOTP configuration found"
+        return 1
+    fi
+
+    if [[ -z "$otp" || ${#otp} -lt 6 ]]; then
+        _morti_log "ERROR" "Failed to generate OTP"
+        return 1
+    fi
+
+    echo "$otp"
+}
+
+_morti_generate_otp_from_secret() {
+    local secret="$1"
+    local otp=""
+
+    if command -v oathtool &>/dev/null; then
+        otp="$(oathtool --totp --base32 "$secret" 2>/dev/null)"
     else
         otp="$(python3 -c "
 import hmac, hashlib, struct, time, base64
-key = base64.b32decode('$MORTI_TOTP_SECRET', casefold=True)
+key = base64.b32decode('$secret', casefold=True)
 msg = struct.pack('>Q', int(time.time()) // 30)
 h = hmac.new(key, msg, hashlib.sha1).digest()
 o = h[-1] & 0x0F
 code = (struct.unpack('>I', h[o:o+4])[0] & 0x7FFFFFFF) % 1000000
 print(f'{code:06d}')
 " 2>/dev/null)"
-    fi
-
-    if [[ -z "$otp" || ${#otp} -lt 6 ]]; then
-        _morti_log "ERROR" "Failed to generate OTP"
-        return 1
     fi
 
     echo "$otp"
@@ -218,6 +263,9 @@ _morti_connect_once() {
         return 1
     fi
 
+    local vpn_password
+    vpn_password="$(_morti_get_password)" || return 1
+
     local otp
     otp="$(_morti_generate_otp)" || return 1
     local otp_remaining
@@ -259,7 +307,7 @@ _morti_connect_once() {
                 -v -v -v \
                 ${extra_flags[@]} \
                 "$server_url" <<MORTI_CREDS
-$MORTI_PASSWORD
+$vpn_password
 $otp
 MORTI_CREDS
         } 2>&1 | tee -a "$MORTI_LOG_FILE"
@@ -287,7 +335,7 @@ MORTI_CREDS
         ${extra_flags[@]} \
         "$server_url" \
         >> "$MORTI_LOG_FILE" 2>&1 <<MORTI_CREDS
-$MORTI_PASSWORD
+$vpn_password
 $otp
 MORTI_CREDS
 

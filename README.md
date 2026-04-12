@@ -15,6 +15,7 @@
 
 - Connect to a Fortinet VPN through OpenConnect
 - Generate TOTP codes automatically from your secret
+- Read passwords and TOTP secrets from Apple Keychain or 1Password
 - Retry failed connections and monitor the tunnel in the background
 - Show clear status, logs, and notifications
 - Keep the workflow down to explicit commands: `connect`, `disconnect`, `status`
@@ -92,10 +93,15 @@ Your config file lives at `~/.morti.conf`.
 MORTI_SERVER="vpn.yourcompany.com"
 MORTI_USERNAME="your.username"
 MORTI_PASSWORD="your-password"
+# MORTI_PASSWORD_CMD="security find-generic-password -w -a your.username -s morti-vpn-password"
+# MORTI_PASSWORD_CMD="op item get 'Fortinet VPN' --fields label=password"
 
 # TOTP: choose one
 MORTI_TOTP_SECRET="BASE32SECRETHERE"
+# MORTI_TOTP_SECRET_CMD="security find-generic-password -w -a your.username -s morti-vpn-totp-secret"
+# MORTI_TOTP_SECRET_CMD="op item get 'Fortinet VPN' --fields label=totp_secret"
 # MORTI_TOTP_CMD="totp-cli p account"
+# MORTI_TOTP_CMD="op item get 'Fortinet VPN' --otp"
 ```
 
 More options are documented in [`morti.conf.example`](morti.conf.example), including:
@@ -104,6 +110,31 @@ More options are documented in [`morti.conf.example`](morti.conf.example), inclu
 - `MORTI_REALM`
 - `MORTI_PING_HOST`
 - `MORTI_EXTRA_ARGS`
+
+### Apple Keychain
+
+You can keep secrets out of `~/.morti.conf` and fetch them at runtime:
+
+```bash
+security add-generic-password -U -a your.username -s morti-vpn-password -w 'your-password'
+security add-generic-password -U -a your.username -s morti-vpn-totp-secret -w 'BASE32SECRETHERE'
+```
+
+Then in `~/.morti.conf`:
+
+```bash
+MORTI_PASSWORD_CMD="security find-generic-password -w -a your.username -s morti-vpn-password"
+MORTI_TOTP_SECRET_CMD="security find-generic-password -w -a your.username -s morti-vpn-totp-secret"
+```
+
+### 1Password
+
+If you use the `op` CLI:
+
+```bash
+MORTI_PASSWORD_CMD="op item get 'Fortinet VPN' --fields label=password"
+MORTI_TOTP_CMD="op item get 'Fortinet VPN' --otp"
+```
 
 ---
 
@@ -152,6 +183,9 @@ Set these before `source ~/.morti.sh` if you want to override defaults:
 | `MORTI_RETRY_DELAY` | `3` | Delay between retries |
 | `MORTI_MONITOR_INTERVAL` | `30` | Health check interval |
 | `MORTI_OPENCONNECT_PATH` | `/opt/homebrew/bin/openconnect` | OpenConnect binary path |
+| `MORTI_PASSWORD_CMD` | unset | Command used to fetch the VPN password |
+| `MORTI_TOTP_SECRET_CMD` | unset | Command used to fetch the raw TOTP secret |
+| `MORTI_TOTP_CMD` | unset | Command used to fetch the current OTP directly |
 
 ---
 
