@@ -1,6 +1,9 @@
 # morti
 
-**Forticlient VPN manager for macOS** — auto-reconnects, generates TOTP codes, and runs silently in the background.
+![morti](morti.jpeg)
+
+**A clean OpenConnect wrapper for Fortinet VPN on macOS.**  
+`morti` handles login, TOTP generation, reconnects, monitoring, and disconnect flow without the usual manual steps.
 
 ![macOS](https://img.shields.io/badge/macOS-Apple_Silicon-black?logo=apple)
 ![Shell](https://img.shields.io/badge/shell-zsh-informational)
@@ -8,46 +11,58 @@
 
 ---
 
-## Quick Install
+## Why morti
+
+- Connect to a Fortinet VPN through OpenConnect
+- Generate TOTP codes automatically from your secret
+- Retry failed connections and monitor the tunnel in the background
+- Show clear status, logs, and notifications
+- Keep the workflow down to explicit commands: `connect`, `disconnect`, `status`
+
+---
+
+## Quick Start
+
+Install:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/arastu/morti/main/install.sh | bash
 ```
 
-That's it. The installer handles dependencies, copies the script, and hooks into your `~/.zshrc`.
+Then:
 
-> **Then:** edit `~/.morti.conf` with your VPN credentials, reload your shell (`source ~/.zshrc`), and run `morti connect`.
-
----
-
-## What It Does
-
-- Connects to a **Fortinet VPN** via OpenConnect
-- **Auto-generates TOTP codes** from your secret (no manual copy-paste)
-- **Monitors the tunnel** every 30 seconds and reconnects on drop
-- Sends **macOS notifications** on connect/disconnect
-- Runs entirely in the background — one command to connect, one to disconnect
+```bash
+nano ~/.morti.conf
+source ~/.zshrc
+morti connect
+```
 
 ---
 
-## Usage
+## Commands
 
-| Command           | What it does                                      |
-| ----------------- | ------------------------------------------------- |
-| `morti connect`   | Connect and start the background monitor          |
-| `morti disconnect`| Disconnect and kill the monitor                   |
-| `morti status`    | Show connection status, PID, uptime, monitor info |
-| `morti reconnect` | Stop then reconnect fresh                         |
-| `morti debug`     | Connect in the foreground with full verbose output|
-| `morti logs`      | Tail `~/.morti.log` in real time                  |
-| `morti setup`     | Generate a blank `~/.morti.conf`                  |
-| `morti help`      | Print the quick-reference card                    |
+| Command | Description |
+| --- | --- |
+| `morti connect` | Connect and start the background monitor |
+| `morti disconnect` | Disconnect and stop the monitor |
+| `morti reconnect` | Disconnect and connect again cleanly |
+| `morti status` | Show VPN and monitor state |
+| `morti debug` | Run OpenConnect in the foreground with verbose output |
+| `morti logs` | Tail `~/.morti.log` |
+| `morti setup` | Create a fresh `~/.morti.conf` |
+| `morti help` | Show the built-in help card |
 
 ---
 
-## Manual Install
+## Install
 
-If you prefer not to pipe to bash:
+### One-line install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/arastu/morti/main/install.sh | bash
+```
+
+### From a clone
 
 ```bash
 git clone https://github.com/arastu/morti.git
@@ -55,21 +70,13 @@ cd morti
 bash install.sh
 ```
 
-Or install manually:
+### Manual install
 
 ```bash
-# 1. Dependencies
 brew install openconnect terminal-notifier oath-toolkit
-
-# 2. Install script
 cp morti.sh ~/.morti.sh
-
-# 3. Create config
 cp morti.conf.example ~/.morti.conf
 chmod 600 ~/.morti.conf
-nano ~/.morti.conf   # fill in your credentials
-
-# 4. Load in your shell
 echo 'source ~/.morti.sh' >> ~/.zshrc
 source ~/.zshrc
 ```
@@ -78,11 +85,7 @@ source ~/.zshrc
 
 ## Configuration
 
-The config file lives at `~/.morti.conf`. Fill it in after install:
-
-```bash
-nano ~/.morti.conf
-```
+Your config file lives at `~/.morti.conf`.
 
 ```bash
 # Required
@@ -90,26 +93,31 @@ MORTI_SERVER="vpn.yourcompany.com"
 MORTI_USERNAME="your.username"
 MORTI_PASSWORD="your-password"
 
-# TOTP — pick ONE method:
-MORTI_TOTP_SECRET="BASE32SECRETHERE"   # Option A: raw secret (recommended)
-# MORTI_TOTP_CMD="totp-cli p account"  # Option B: custom command
+# TOTP: choose one
+MORTI_TOTP_SECRET="BASE32SECRETHERE"
+# MORTI_TOTP_CMD="totp-cli p account"
 ```
 
-See [`morti.conf.example`](morti.conf.example) for all options including server cert pinning, realm, custom ping host, and more.
+More options are documented in [`morti.conf.example`](morti.conf.example), including:
+
+- `MORTI_SERVERCERT`
+- `MORTI_REALM`
+- `MORTI_PING_HOST`
+- `MORTI_EXTRA_ARGS`
 
 ---
 
 ## Passwordless sudo
 
-OpenConnect needs root to create a tunnel interface. Grant it once so you never get a password prompt:
+OpenConnect needs root privileges to create and manage the tunnel. To avoid repeated password prompts:
 
 ```bash
 sudo visudo -f /etc/sudoers.d/openconnect
 ```
 
-Add these lines (replace `yourusername`):
+Add:
 
-```
+```text
 yourusername ALL=(ALL) NOPASSWD: /opt/homebrew/bin/openconnect
 yourusername ALL=(ALL) NOPASSWD: /bin/kill
 ```
@@ -118,35 +126,77 @@ yourusername ALL=(ALL) NOPASSWD: /bin/kill
 
 ## How It Works
 
-```
+```text
 morti connect
-  │
-  ├─ Load & validate ~/.morti.conf
-  ├─ Generate fresh TOTP (oathtool → totp-cli → python3 fallback)
-  ├─ Kill any existing openconnect process
-  ├─ Launch: openconnect --protocol=fortinet
-  │    └─ Feeds password + OTP via stdin
-  ├─ Verify tunnel (process + utun interface + optional ping)
-  │    ├─ Success → macOS notification
-  │    └─ Failure → retry up to 5×
-  └─ Background monitor (every 30 s)
-       └─ Tunnel drop → auto-reconnect
+  -> load ~/.morti.conf
+  -> generate a fresh OTP
+  -> clean up any morti-managed session
+  -> start openconnect
+  -> verify tunnel health
+  -> start background monitor
 ```
+
+If the tunnel drops, the monitor retries the connection automatically.
 
 ---
 
 ## Environment Variables
 
-Override in `~/.zshrc` before the `source` line:
+Set these before `source ~/.morti.sh` if you want to override defaults:
 
-| Variable                 | Default                         | Purpose                   |
-| ------------------------ | ------------------------------- | ------------------------- |
-| `MORTI_CONFIG_FILE`      | `~/.morti.conf`                 | Config file path          |
-| `MORTI_LOG_FILE`         | `~/.morti.log`                  | Log file path             |
-| `MORTI_MAX_RETRIES`      | `5`                             | Retries on failure        |
-| `MORTI_RETRY_DELAY`      | `3`                             | Seconds between retries   |
-| `MORTI_MONITOR_INTERVAL` | `30`                            | Health-check interval (s) |
-| `MORTI_OPENCONNECT_PATH` | `/opt/homebrew/bin/openconnect` | Binary location           |
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MORTI_CONFIG_FILE` | `~/.morti.conf` | Config file path |
+| `MORTI_LOG_FILE` | `~/.morti.log` | Log file path |
+| `MORTI_MAX_RETRIES` | `5` | Retry count |
+| `MORTI_RETRY_DELAY` | `3` | Delay between retries |
+| `MORTI_MONITOR_INTERVAL` | `30` | Health check interval |
+| `MORTI_OPENCONNECT_PATH` | `/opt/homebrew/bin/openconnect` | OpenConnect binary path |
+
+---
+
+## Troubleshooting
+
+**Config file not found**
+
+Run:
+
+```bash
+morti setup
+```
+
+or:
+
+```bash
+cp morti.conf.example ~/.morti.conf
+```
+
+**Failed to generate OTP**
+
+Make sure `oath-toolkit` is installed, or verify your `MORTI_TOTP_CMD`.
+
+**Connection keeps failing**
+
+Run:
+
+```bash
+morti debug
+```
+
+If needed, try `MORTI_EXTRA_ARGS="--no-dtls"` or pin the server certificate with `MORTI_SERVERCERT`.
+
+**Tunnel is up but traffic is broken**
+
+Set `MORTI_PING_HOST` to an internal reachable IP so the monitor can detect a dead tunnel.
+
+**`morti disconnect` does not stop the monitor**
+
+Check:
+
+```bash
+morti status
+rm -f ~/.morti.monitor.pid
+```
 
 ---
 
@@ -156,30 +206,11 @@ Override in `~/.zshrc` before the `source` line:
 curl -fsSL https://raw.githubusercontent.com/arastu/morti/main/uninstall.sh | bash
 ```
 
-Or from a cloned repo:
+Or:
 
 ```bash
 bash uninstall.sh
 ```
-
----
-
-## Troubleshooting
-
-**"Config file not found"**
-→ Run `morti setup` or `cp morti.conf.example ~/.morti.conf`
-
-**"Failed to generate OTP"**
-→ Ensure `brew install oath-toolkit` succeeded, or check your `MORTI_TOTP_CMD`
-
-**Connection keeps failing**
-→ Run `morti debug` to see the full handshake output. Try adding `--servercert sha256:...` or `MORTI_EXTRA_ARGS="--no-dtls"` if UDP is blocked.
-
-**Tunnel up but no traffic**
-→ Set `MORTI_PING_HOST` to an internal IP — the monitor will detect the dead tunnel and reconnect.
-
-**`morti disconnect` doesn't kill the monitor**
-→ Check `morti status` for the monitor PID, then `kill <PID>`. Remove stale file: `rm ~/.morti.monitor.pid`
 
 ---
 
