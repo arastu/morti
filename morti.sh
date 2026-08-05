@@ -380,10 +380,20 @@ _morti_connect_with_retry() {
 }
 
 _morti_monitor() {
-    # Clean up PID file on exit
+    # $$ in a forked background function is the parent shell's PID, so grab
+    # the real process PID for pidfile ownership checks. Global (not local)
+    # because zsh runs the EXIT trap after function locals are gone; the
+    # monitor always runs in its own forked process, so nothing leaks.
+    typeset -g self_pid=""
+    zmodload zsh/system 2>/dev/null && self_pid="${sysparams[pid]}"
+
+    # Clean up PID file on exit — but only if we still own it, so a
+    # superseded monitor can't delete the active monitor's pidfile
     trap '
         trap - INT TERM HUP EXIT
-        rm -f "$_MORTI_MONITOR_PIDFILE"
+        if [[ -z "$self_pid" || "$(cat "$_MORTI_MONITOR_PIDFILE" 2>/dev/null)" == "$self_pid" ]]; then
+            rm -f "$_MORTI_MONITOR_PIDFILE"
+        fi
         _morti_log "INFO" "Monitor exiting"
         exit 0
     ' INT TERM HUP EXIT
@@ -393,6 +403,17 @@ _morti_monitor() {
 
     while true; do
         sleep "$MORTI_MONITOR_INTERVAL"
+
+        # A missing pidfile means the user disconnected; a different PID in it
+        # means another monitor took over. Either way: exit, never reconnect.
+        if [[ ! -f "$_MORTI_MONITOR_PIDFILE" ]]; then
+            _morti_log "INFO" "Monitor PID file removed — stopping monitor"
+            return 0
+        fi
+        if [[ -n "$self_pid" && "$(<"$_MORTI_MONITOR_PIDFILE")" != "$self_pid" ]]; then
+            _morti_log "INFO" "Another monitor has taken over — stopping this one"
+            return 0
+        fi
 
         if ! _morti_is_connected; then
             _morti_log "WARN" "Connection dropped — attempting reconnect ..."
@@ -405,28 +426,34 @@ _morti_monitor() {
     done
 }
 
+_morti_stop_monitor() {
+    [[ -f "$_MORTI_MONITOR_PIDFILE" ]] || return 0
+
+    local monitor_pid
+    monitor_pid="$(cat "$_MORTI_MONITOR_PIDFILE" 2>/dev/null)"
+    if [[ "$monitor_pid" == <-> && "$monitor_pid" -gt 1 ]]; then
+        # TERM the monitor FIRST so the signal is already pending when its
+        # current sleep is killed — it runs its exit trap instead of looping
+        # once more and possibly reconnecting
+        kill "$monitor_pid" 2>/dev/null
+        # Kill child processes (e.g. sleep, openconnect spawned by retries)
+        pkill -P "$monitor_pid" 2>/dev/null
+        # Also try process group kill as a fallback
+        kill -- -"$monitor_pid" 2>/dev/null
+        # Wait briefly, then force-kill any survivors
+        sleep 1
+        kill -9 "$monitor_pid" 2>/dev/null
+        pkill -9 -P "$monitor_pid" 2>/dev/null
+        _morti_log "INFO" "Monitor process ($monitor_pid) stopped"
+    elif [[ -n "$monitor_pid" ]]; then
+        _morti_log "WARN" "Ignoring invalid monitor PID file contents: $monitor_pid"
+    fi
+    rm -f "$_MORTI_MONITOR_PIDFILE"
+}
+
 _morti_stop() {
     # Kill the monitor FIRST so it doesn't see the tunnel drop and reconnect
-    if [[ -f "$_MORTI_MONITOR_PIDFILE" ]]; then
-        local monitor_pid
-        monitor_pid="$(cat "$_MORTI_MONITOR_PIDFILE" 2>/dev/null)"
-        if [[ "$monitor_pid" == <-> && "$monitor_pid" -gt 1 ]]; then
-            # Kill child processes first (e.g. sleep, openconnect spawned by retries)
-            pkill -P "$monitor_pid" 2>/dev/null
-            # Kill the monitor subshell itself
-            kill "$monitor_pid" 2>/dev/null
-            # Also try process group kill as a fallback
-            kill -- -"$monitor_pid" 2>/dev/null
-            # Wait briefly, then force-kill any survivors
-            sleep 1
-            kill -9 "$monitor_pid" 2>/dev/null
-            pkill -9 -P "$monitor_pid" 2>/dev/null
-            _morti_log "INFO" "Monitor process ($monitor_pid) stopped"
-        elif [[ -n "$monitor_pid" ]]; then
-            _morti_log "WARN" "Ignoring invalid monitor PID file contents: $monitor_pid"
-        fi
-        rm -f "$_MORTI_MONITOR_PIDFILE"
-    fi
+    _morti_stop_monitor
 
     # Now kill OpenConnect
     if ! _morti_kill_existing; then
@@ -513,6 +540,9 @@ morti() {
         connect|up)
             _MORTI_DEBUG=0
             _morti_load_config || return 1
+            # Stop any existing monitor so repeated connects never leave an
+            # orphaned monitor behind that would reconnect after disconnect
+            _morti_stop_monitor
             if _morti_connect_with_retry; then
                 _morti_monitor &!
                 echo $! > "$_MORTI_MONITOR_PIDFILE"

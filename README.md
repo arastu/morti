@@ -223,6 +223,15 @@ If needed, try `MORTI_EXTRA_ARGS="--no-dtls"` or pin the server certificate with
 
 Set `MORTI_PING_HOST` to an internal reachable IP so the monitor can detect a dead tunnel.
 
+**VPN reconnects by itself after `morti disconnect`**
+
+This was caused by orphaned monitors left behind when `morti connect` was run more than once (fixed — monitors now stop themselves when they lose ownership of `~/.morti.monitor.pid`). If you still see it on an older version, find and kill the stray monitor shell, then update:
+
+```bash
+morti status
+rm -f ~/.morti.monitor.pid   # any leftover monitor exits on its next check
+```
+
 **`morti disconnect` does not stop the monitor**
 
 Check:
