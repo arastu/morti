@@ -10,6 +10,7 @@
 #   morti disconnect # Disconnect from VPN
 #   morti status     # Check connection status
 #   morti logs       # Tail the log file
+#   morti dns-restore # Undo leftover VPN DNS servers
 #
 # Config: ~/.morti.conf (see example file)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -21,9 +22,13 @@ MORTI_MAX_RETRIES="${MORTI_MAX_RETRIES:-5}"
 MORTI_RETRY_DELAY="${MORTI_RETRY_DELAY:-3}"
 MORTI_MONITOR_INTERVAL="${MORTI_MONITOR_INTERVAL:-30}"
 MORTI_OPENCONNECT_PATH="${MORTI_OPENCONNECT_PATH:-/opt/homebrew/bin/openconnect}"
+MORTI_STOP_TIMEOUT="${MORTI_STOP_TIMEOUT:-10}"
+MORTI_RESTORE_DNS="${MORTI_RESTORE_DNS:-1}"
 _MORTI_DEBUG=0
 _MORTI_MONITOR_PIDFILE="${HOME}/.morti.monitor.pid"
 _MORTI_OPENCONNECT_PIDFILE="${HOME}/.morti.openconnect.pid"
+_MORTI_DNS_BACKUP_FILE="${HOME}/.morti.dns.backup"
+_MORTI_VPN_DNS_FILE="${HOME}/.morti.dns.vpn"
 
 # ── Helper Functions ─────────────────────────────────────────────────────────
 
@@ -40,6 +45,26 @@ _morti_log() {
     else
         echo "\033[0;32m$message\033[0m"
     fi
+}
+
+# Settings that come from the config file or the environment are used in
+# arithmetic and to gate cleanup, so a typo must not silently change behaviour
+# (MORTI_STOP_TIMEOUT="5s" evaluates to 0 in zsh arithmetic, which would send
+# every OpenConnect process straight to SIGKILL and skip its cleanup hook).
+_morti_sanitize_settings() {
+    if [[ "$MORTI_STOP_TIMEOUT" != <-> ]] || (( MORTI_STOP_TIMEOUT < 2 )); then
+        _morti_log "WARN" "MORTI_STOP_TIMEOUT='$MORTI_STOP_TIMEOUT' is not a usable timeout — using 10s so OpenConnect keeps its cleanup window"
+        MORTI_STOP_TIMEOUT=10
+    fi
+
+    case "${MORTI_RESTORE_DNS:l}" in
+        1|true|yes|on)  MORTI_RESTORE_DNS=1 ;;
+        0|false|no|off) MORTI_RESTORE_DNS=0 ;;
+        *)
+            _morti_log "WARN" "MORTI_RESTORE_DNS='$MORTI_RESTORE_DNS' is not a boolean — keeping DNS restore enabled"
+            MORTI_RESTORE_DNS=1
+            ;;
+    esac
 }
 
 _morti_notify() {
@@ -74,6 +99,285 @@ _morti_list_managed_openconnect_pids() {
     '
 }
 
+# ── DNS State Management ─────────────────────────────────────────────────────
+#
+# The stock vpnc-script does not only set tunnel-scoped DNS: on macOS it writes
+# the VPN's DNS servers into the *active network service* with
+#   networksetup -setdnsservers "<service>" <vpn dns ...>
+# which is a persistent System Settings change. It is undone only when
+# OpenConnect exits gracefully and re-runs the script with reason=disconnect.
+# A force-kill, crash, sleep or reboot while connected therefore leaves the VPN
+# DNS servers configured on Wi-Fi/Ethernet after the tunnel is long gone.
+#
+# morti snapshots DNS before connecting and puts it back after disconnecting —
+# and on the next connect, so leftovers from a crashed session self-heal.
+
+_morti_dns_services() {
+    # Skip the header line and disabled services (prefixed with '*')
+    networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*'
+}
+
+_morti_get_service_dns() {
+    local svc="$1" out
+    out="$(networksetup -getdnsservers "$svc" 2>/dev/null)" || return 1
+    [[ -n "$out" ]] || return 1
+
+    if [[ "$out" == *"aren't any DNS Servers"* ]]; then
+        echo "Empty"
+    else
+        echo "${out//$'\n'/ }"
+    fi
+}
+
+_morti_tunnel_dns_servers() {
+    local keys key servers
+    keys="$(scutil <<< 'list State:/Network/Service/utun[0-9]+/DNS' 2>/dev/null | sed -n 's/.*= *//p')"
+    [[ -n "$keys" ]] || return 0
+
+    servers="$(
+        while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            scutil <<< "show $key" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}'
+        done <<< "$keys" | sort -u | tr '\n' ' '
+    )"
+
+    echo "${servers% }"
+}
+
+_morti_dns_lists_intersect() {
+    local a b
+    for a in ${=1}; do
+        for b in ${=2}; do
+            [[ "$a" == "$b" ]] && return 0
+        done
+    done
+    return 1
+}
+
+# A stale snapshot is worse than none: restoring from it would apply DNS
+# recorded on another network or in another session.
+_morti_discard_dns_backup() {
+    [[ -f "$_MORTI_DNS_BACKUP_FILE" ]] || return 0
+    rm -f "$_MORTI_DNS_BACKUP_FILE"
+    _morti_log "WARN" "Discarded the previous DNS snapshot — restoring from it could apply settings from another session"
+}
+
+_morti_snapshot_dns() {
+    (( MORTI_RESTORE_DNS )) || return 0
+
+    # If a tunnel is already up, its DNS servers are the evidence that lets a
+    # later restore tell VPN leftovers from DNS the user set themselves
+    _morti_record_vpn_dns
+
+    local tmp="${_MORTI_DNS_BACKUP_FILE}.tmp"
+    : > "$tmp" 2>/dev/null || {
+        _morti_log "WARN" "Cannot write DNS snapshot to $_MORTI_DNS_BACKUP_FILE"
+        _morti_discard_dns_backup
+        return 1
+    }
+
+    # Never record VPN-pushed servers as the baseline — that would make the
+    # "restore" put the VPN DNS back. Happens when the tunnel is already up, or
+    # when an earlier session leaked. Fall back to the previous snapshot value,
+    # or to Empty (DHCP-provided DNS), which is what a clean disconnect sets.
+    local vpn_dns previous
+    vpn_dns="$( { [[ -f "$_MORTI_VPN_DNS_FILE" ]] && cat "$_MORTI_VPN_DNS_FILE"; _morti_tunnel_dns_servers; } | tr '\n' ' ')"
+
+    local svc dns
+    while IFS= read -r svc; do
+        [[ -n "$svc" ]] || continue
+        dns="$(_morti_get_service_dns "$svc")" || continue
+
+        if [[ -n "${vpn_dns// /}" ]] && _morti_dns_lists_intersect "$dns" "$vpn_dns"; then
+            previous=""
+            [[ -f "$_MORTI_DNS_BACKUP_FILE" ]] && \
+                previous="$(awk -F'\t' -v s="$svc" '$1 == s { print $2 }' "$_MORTI_DNS_BACKUP_FILE")"
+            _morti_log "WARN" "'$svc' currently uses VPN DNS ($dns) — recording '${previous:-Empty}' as its baseline"
+            dns="${previous:-Empty}"
+        fi
+
+        printf '%s\t%s\n' "$svc" "$dns" >> "$tmp"
+    done < <(_morti_dns_services)
+
+    if ! mv -f "$tmp" "$_MORTI_DNS_BACKUP_FILE" 2>/dev/null; then
+        rm -f "$tmp"
+        _morti_log "WARN" "Cannot write DNS snapshot to $_MORTI_DNS_BACKUP_FILE"
+        _morti_discard_dns_backup
+        return 1
+    fi
+
+    chmod 600 "$_MORTI_DNS_BACKUP_FILE" 2>/dev/null
+    _morti_log "INFO" "Saved pre-connect DNS settings to $_MORTI_DNS_BACKUP_FILE"
+}
+
+# Records the DNS servers the live tunnel pushed. Safe to call repeatedly — it
+# only writes (and logs) when the list actually changes, so the monitor and
+# status can keep it fresh for sessions that never hit the connect success path
+# (morti debug runs OpenConnect in the foreground).
+_morti_record_vpn_dns() {
+    (( MORTI_RESTORE_DNS )) || return 1
+
+    local servers previous=""
+    servers="$(_morti_tunnel_dns_servers)"
+    [[ -n "$servers" ]] || return 1
+
+    [[ -f "$_MORTI_VPN_DNS_FILE" ]] && previous="$(<"$_MORTI_VPN_DNS_FILE")"
+    [[ "$servers" == "$previous" ]] && return 0
+
+    echo "$servers" > "$_MORTI_VPN_DNS_FILE"
+    _morti_log "INFO" "VPN pushed DNS servers: $servers"
+}
+
+# morti debug runs OpenConnect in the foreground, so nothing gets to record the
+# pushed DNS afterwards. Watch for the tunnel in the background instead.
+_morti_watch_vpn_dns() {
+    (( MORTI_RESTORE_DNS )) || return 1
+
+    local waited=0
+    while (( waited < 60 )); do
+        _morti_record_vpn_dns && return 0
+        sleep 1
+        (( waited += 1 ))
+    done
+    return 1
+}
+
+# Prints one "service<TAB>current<TAB>saved" line per service whose DNS differs
+# from the snapshot *with evidence that the VPN caused it* — a service carrying
+# one of the addresses the VPN actually pushed. Anything else is treated as the
+# user's own change and left alone, including when no VPN DNS was ever recorded:
+# without that evidence there is nothing to distinguish a leak from a choice.
+#
+# --after-teardown additionally reports services that are now empty but had DNS
+# in the snapshot. The vpnc-script disconnect hook resets DNS to "Empty" rather
+# than to the previous value, so a clean disconnect silently drops a manually
+# configured resolver. That is only a safe inference right after a teardown —
+# at any other time an empty service is just as likely to be a switch back to
+# DHCP that the user made deliberately.
+_morti_dns_leaks() {
+    local after_teardown=0
+    [[ "$1" == "--after-teardown" ]] && after_teardown=1
+
+    [[ -f "$_MORTI_DNS_BACKUP_FILE" ]] || return 0
+
+    local vpn_dns=""
+    [[ -f "$_MORTI_VPN_DNS_FILE" ]] && vpn_dns="$(<"$_MORTI_VPN_DNS_FILE")"
+
+    local svc saved current
+    while IFS=$'\t' read -r svc saved; do
+        [[ -n "$svc" ]] || continue
+        current="$(_morti_get_service_dns "$svc")" || continue
+        [[ "$current" == "$saved" ]] && continue
+
+        if (( after_teardown )) && [[ "$current" == "Empty" && "$saved" != "Empty" ]]; then
+            : # blanked by the disconnect hook — put the saved settings back
+        elif [[ -z "$vpn_dns" ]]; then
+            continue
+        elif ! _morti_dns_lists_intersect "$current" "$vpn_dns"; then
+            continue
+        fi
+
+        printf '%s\t%s\t%s\n' "$svc" "$current" "$saved"
+    done < "$_MORTI_DNS_BACKUP_FILE"
+}
+
+# macOS normally drops State:/Network/Service/utunN/* when the interface goes
+# away; a force-killed tunnel can leave them behind, so clear the orphans.
+_morti_cleanup_stale_tunnel_dns() {
+    local keys key dev
+    keys="$(scutil <<< 'list State:/Network/Service/utun[0-9]+/(DNS|IPv4)' 2>/dev/null | sed -n 's/.*= *//p')"
+    [[ -n "$keys" ]] || return 0
+
+    while IFS= read -r key; do
+        [[ -n "$key" ]] || continue
+        dev="${key#State:/Network/Service/}"
+        dev="${dev%%/*}"
+        # Interface still exists — the state belongs to a live tunnel
+        ifconfig "$dev" >/dev/null 2>&1 && continue
+
+        if sudo -n scutil >/dev/null 2>&1 <<EOF
+open
+remove $key
+close
+EOF
+        then
+            _morti_log "INFO" "Removed stale network state: $key"
+        fi
+    done <<< "$keys"
+}
+
+_morti_flush_dns_cache() {
+    dscacheutil -flushcache 2>/dev/null
+    sudo -n killall -HUP mDNSResponder 2>/dev/null
+    return 0
+}
+
+# Returns 0 when DNS was restored, 1 when there was nothing to restore, and 2
+# when leftovers were found but could not be reset — callers must be able to
+# tell "all good" from "still broken, and it needs a human".
+#
+#   --force           restore even with MORTI_RESTORE_DNS=0 (explicit request)
+#   --after-teardown  also repair services the disconnect hook blanked
+_morti_restore_dns() {
+    local force=0
+    local leak_args=()
+
+    while (( $# )); do
+        case "$1" in
+            --force)          force=1 ;;
+            --after-teardown) leak_args+=("$1") ;;
+        esac
+        shift
+    done
+
+    (( MORTI_RESTORE_DNS || force )) || return 1
+
+    _morti_cleanup_stale_tunnel_dns
+
+    local leaks
+    leaks="$(_morti_dns_leaks "${leak_args[@]}")"
+    [[ -n "$leaks" ]] || return 1
+
+    local svc current saved restored=0 failed=0
+    while IFS=$'\t' read -r svc current saved; do
+        [[ -n "$svc" ]] || continue
+        _morti_log "INFO" "Restoring DNS on '$svc': $current → $saved"
+        if networksetup -setdnsservers "$svc" ${=saved} 2>/dev/null \
+            || sudo -n networksetup -setdnsservers "$svc" ${=saved} 2>/dev/null; then
+            restored=1
+        else
+            failed=1
+            _morti_log "ERROR" "Could not reset DNS on '$svc' — set it to '$saved' in System Settings → Network → DNS, or run: sudo networksetup -setdnsservers '$svc' $saved"
+        fi
+    done <<< "$leaks"
+
+    (( restored )) && _morti_flush_dns_cache
+    (( failed )) && return 2
+
+    _morti_log "INFO" "DNS settings restored"
+    return 0
+}
+
+# Everything a connection attempt needs before the tunnel comes up: heal DNS a
+# previous session leaked, then record the baseline this session restores to.
+# Lives on the shared connect path so no entry point can skip it and later
+# restore from a stale baseline.
+_morti_prepare_dns_for_connect() {
+    (( MORTI_RESTORE_DNS )) || return 0
+
+    # Never strip DNS from a tunnel that is still up: the connect attempt may
+    # still fail, leaving a live session without its resolvers
+    if _morti_is_connected; then
+        return 0
+    fi
+
+    _morti_restore_dns
+    if ! _morti_snapshot_dns; then
+        _morti_log "WARN" "No DNS snapshot for this session — 'morti dns-restore' will have nothing to restore"
+        return 1
+    fi
+}
+
 _morti_load_config() {
     if [[ ! -f "$MORTI_CONFIG_FILE" ]]; then
         _morti_log "ERROR" "Config file not found: $MORTI_CONFIG_FILE"
@@ -102,6 +406,8 @@ _morti_load_config() {
         _morti_log "ERROR" "Missing config values: ${missing[*]}"
         return 1
     fi
+
+    _morti_sanitize_settings
 
     return 0
 }
@@ -192,6 +498,10 @@ _morti_kill_existing() {
     local pid
     local pids=()
 
+    # `morti stop` reaches this without loading the config, so the shutdown
+    # window has to be validated here too
+    _morti_sanitize_settings
+
     while IFS= read -r pid; do
         [[ -n "$pid" ]] && pids+=("$pid")
     done < <(_morti_list_managed_openconnect_pids)
@@ -210,10 +520,26 @@ _morti_kill_existing() {
         fi
     done
 
-    sleep 2
+    # SIGINT makes OpenConnect run the vpnc-script disconnect hook, which is
+    # what puts DNS and routes back. SIGKILL skips it, so wait for a clean exit
+    # (up to MORTI_STOP_TIMEOUT) before escalating.
+    local waited=0 alive
+    while (( waited < MORTI_STOP_TIMEOUT * 2 )); do
+        alive=0
+        for pid in "${pids[@]}"; do
+            if ps -p "$pid" >/dev/null 2>&1; then
+                alive=1
+                break
+            fi
+        done
+        (( alive )) || break
+        sleep 0.5
+        (( waited += 1 ))
+    done
 
     for pid in "${pids[@]}"; do
         if ps -p "$pid" >/dev/null 2>&1; then
+            _morti_log "WARN" "OpenConnect $pid did not exit within ${MORTI_STOP_TIMEOUT}s — force-killing (its DNS/route cleanup is skipped)"
             if ! sudo kill -9 "$pid" 2>/dev/null; then
                 _morti_log "ERROR" "Failed to force-kill OpenConnect process $pid"
                 return 1
@@ -278,6 +604,10 @@ _morti_connect_once() {
     fi
 
     _morti_kill_existing || return 1
+
+    # After the kill, so a still-running tunnel can neither lose its DNS nor
+    # poison the baseline this session will restore to
+    _morti_prepare_dns_for_connect
 
     # Ensure the server URL has https:// prefix
     local server_url="$MORTI_SERVER"
@@ -345,6 +675,7 @@ MORTI_CREDS
     sleep 3
 
     if [[ $rc -eq 0 ]] && _morti_is_connected; then
+        _morti_record_vpn_dns
         _morti_log "INFO" "VPN connected successfully"
         _morti_notify "VPN Connected ✅" "Connected to $MORTI_SERVER"
         return 0
@@ -415,7 +746,11 @@ _morti_monitor() {
             return 0
         fi
 
-        if ! _morti_is_connected; then
+        if _morti_is_connected; then
+            # Keep the pushed DNS list current: it is the evidence that tells a
+            # later restore apart from DNS the user changed themselves
+            _morti_record_vpn_dns
+        else
             _morti_log "WARN" "Connection dropped — attempting reconnect ..."
             _morti_notify "VPN Reconnecting 🔄" "Connection lost. Reconnecting ..."
             _morti_connect_with_retry || {
@@ -462,16 +797,27 @@ _morti_stop() {
         return 1
     fi
 
+    # Undo any VPN DNS servers left on the network services, whether OpenConnect
+    # skipped its own cleanup or cleaned up the wrong service. This is also the
+    # one moment where a blanked service can be attributed to the teardown.
+    _morti_restore_dns --after-teardown
+    (( $? == 2 )) && _morti_notify "VPN DNS ⚠️" "Could not restore DNS — run: morti dns-restore"
+
     _morti_log "INFO" "VPN disconnected"
     _morti_notify "VPN Disconnected 🔌" "OpenConnect VPN has been stopped"
 }
 
 _morti_status() {
     local openconnect_pid=""
+    local connected=0
 
     openconnect_pid="$(_morti_get_openconnect_pid)" || true
 
     if _morti_is_connected; then
+        connected=1
+        # Cheap opportunity to keep the pushed DNS list current, which matters
+        # for sessions with no monitor (morti debug)
+        _morti_record_vpn_dns
         echo "\033[0;32m● VPN is CONNECTED\033[0m"
         echo "  Server  : ${MORTI_SERVER:-unknown}"
         echo "  PID     : ${openconnect_pid:-n/a}"
@@ -491,6 +837,21 @@ _morti_status() {
         fi
     else
         echo "\033[0;31m○ Monitor is NOT RUNNING\033[0m"
+    fi
+
+    local dns_leaks=""
+    (( MORTI_RESTORE_DNS )) && dns_leaks="$(_morti_dns_leaks)"
+    if [[ -n "$dns_leaks" ]]; then
+        local svc current saved
+        while IFS=$'\t' read -r svc current saved; do
+            [[ -n "$svc" ]] || continue
+            if (( connected )); then
+                echo "\033[0;32m● DNS on '$svc'\033[0m: $current (from VPN, was: $saved)"
+            else
+                echo "\033[0;33m⚠ DNS on '$svc' still set to $current\033[0m (should be: $saved)"
+                echo "  Fix with: morti dns-restore"
+            fi
+        done <<< "$dns_leaks"
     fi
 }
 
@@ -555,6 +916,9 @@ morti() {
             _MORTI_DEBUG=1
             _morti_log "DEBUG" "━━━ Debug session started ━━━"
             _morti_load_config || { _MORTI_DEBUG=0; return 1; }
+            # OpenConnect runs in the foreground here, so nothing else gets to
+            # record the DNS it pushes — watch for it from the background
+            _morti_watch_vpn_dns &!
             # Single attempt, foreground, no monitor — Ctrl-C to stop
             _morti_connect_once
             local rc=$?
@@ -581,6 +945,27 @@ morti() {
             _morti_load_config >/dev/null 2>&1
             _morti_status
             ;;
+        dns-restore|dns)
+            if [[ ! -f "$_MORTI_DNS_BACKUP_FILE" ]]; then
+                _morti_log "WARN" "No DNS snapshot yet ($_MORTI_DNS_BACKUP_FILE) — nothing to restore"
+                return 1
+            fi
+            if _morti_is_connected; then
+                _morti_log "WARN" "VPN is still connected — disconnect first, or the VPN DNS will just come back"
+                return 1
+            fi
+            # An explicit request overrides MORTI_RESTORE_DNS=0: opting out of
+            # the automatic restore is exactly why someone runs this by hand
+            (( MORTI_RESTORE_DNS )) || \
+                _morti_log "WARN" "MORTI_RESTORE_DNS=0 — restoring anyway because you asked for it"
+
+            _morti_restore_dns --force --after-teardown
+            case $? in
+                0) _morti_log "INFO" "DNS restore complete" ;;
+                2) _morti_log "ERROR" "DNS could not be restored — see the errors above"; return 1 ;;
+                *) _morti_log "INFO" "Nothing to restore — DNS already matches the saved settings" ;;
+            esac
+            ;;
         logs)
             tail -f "$MORTI_LOG_FILE"
             ;;
@@ -598,6 +983,7 @@ morti() {
 │  morti reconnect    Restart the connection     │
 │  morti status       Show connection status     │
 │  morti logs         Tail the log file          │
+│  morti dns-restore  Undo leftover VPN DNS      │
 │  morti setup        Create config file         │
 │  morti help         Show this help             │
 ├─────────────────────────────────────────────┤
@@ -608,6 +994,10 @@ morti() {
   Debug mode runs OpenConnect in the foreground
   with -v -v -v so you see the full handshake.
   Press Ctrl-C to stop. No auto-retry or monitor.
+
+  morti saves your DNS settings before connecting
+  and restores them on disconnect, so VPN DNS
+  servers never stay behind in System Settings.
 EOF
             ;;
         *)
