@@ -152,22 +152,107 @@ check "baseline preserved" "192.168.1.1" "$(awk -F'\t' '$1 == "Wi-Fi" { print $2
 _morti_restore_dns >/dev/null
 check "user DNS restored"  "192.168.1.1" "$(svc_dns 'Wi-Fi')"
 
-print "\n11. a clean disconnect that blanked custom DNS is repaired"
-# vpnc-script's disconnect hook always resets to "Empty", never to what was there
+print "\n11. a blanked service is only repaired right after a teardown"
+# The vpnc-script disconnect hook resets DNS to "Empty" instead of to the
+# previous value, but an empty service is otherwise a deliberate DHCP switch
 rm -f "$_MORTI_DNS_BACKUP_FILE" "$_MORTI_VPN_DNS_FILE"
 : > "$TUNDNS"
 networksetup -setdnsservers "Wi-Fi" 1.1.1.1
 _morti_snapshot_dns >/dev/null
 networksetup -setdnsservers "Wi-Fi" Empty
 _morti_restore_dns >/dev/null
-check "custom DNS put back" "1.1.1.1" "$(svc_dns 'Wi-Fi')"
+check "user's switch to DHCP kept"  "Empty"   "$(svc_dns 'Wi-Fi')"
+_morti_restore_dns --after-teardown >/dev/null
+check "teardown blanking repaired"  "1.1.1.1" "$(svc_dns 'Wi-Fi')"
 
-print "\n12. MORTI_RESTORE_DNS=0 disables snapshot and restore"
+print "\n12. MORTI_RESTORE_DNS=0 disables the automatic restore"
 networksetup -setdnsservers "Wi-Fi" 10.22.232.232
 : > "$TESTDIR/calls.log"
 MORTI_RESTORE_DNS=0 _morti_restore_dns >/dev/null
 check "no networksetup writes" ""              "$(cat "$TESTDIR/calls.log")"
 check "dns untouched"          "10.22.232.232" "$(svc_dns 'Wi-Fi')"
+
+print "\n13. ... but an explicit --force request still restores"
+printf '10.22.232.232\n' > "$_MORTI_VPN_DNS_FILE"
+MORTI_RESTORE_DNS=0 _morti_restore_dns --force >/dev/null
+check "restored on request" "1.1.1.1" "$(svc_dns 'Wi-Fi')"
+
+print "\n14. with no recorded VPN DNS, nothing is treated as a leak"
+# Without that evidence a difference is indistinguishable from a user's change
+rm -f "$_MORTI_VPN_DNS_FILE"
+networksetup -setdnsservers "Wi-Fi" 9.9.9.9
+: > "$TESTDIR/calls.log"
+_morti_restore_dns --after-teardown >/dev/null
+check "user value kept"        "9.9.9.9" "$(svc_dns 'Wi-Fi')"
+check "no networksetup writes" ""        "$(cat "$TESTDIR/calls.log")"
+
+print "\n15. return codes distinguish restored / nothing-to-do / failed"
+printf '10.22.232.232\n' > "$_MORTI_VPN_DNS_FILE"
+networksetup -setdnsservers "Wi-Fi" 10.22.232.232
+_morti_restore_dns >/dev/null; check "0 = restored" "0" "$?"
+_morti_restore_dns >/dev/null; check "1 = nothing to restore" "1" "$?"
+
+networksetup -setdnsservers "Wi-Fi" 10.22.232.232
+functions -c networksetup _networksetup_orig
+networksetup() {                       # every write attempt fails (e.g. no sudo)
+    [[ "$1" == "-setdnsservers" ]] && return 1
+    _networksetup_orig "$@"
+}
+_morti_restore_dns >/dev/null; check "2 = found but could not restore" "2" "$?"
+functions -c _networksetup_orig networksetup
+check "leak still reported" "1" "$(_morti_dns_leaks | grep -c 'Wi-Fi')"
+_morti_restore_dns >/dev/null
+
+print "\n16. a failed snapshot discards the stale baseline"
+networksetup -setdnsservers "Wi-Fi" 1.1.1.1
+_morti_snapshot_dns >/dev/null
+check "baseline written" "1" "$([[ -f "$_MORTI_DNS_BACKUP_FILE" ]] && echo 1 || echo 0)"
+mkdir "${_MORTI_DNS_BACKUP_FILE}.tmp"      # the scratch write now fails
+_morti_snapshot_dns 2>/dev/null
+check "snapshot failed"   "1" "$?"
+check "stale one dropped" "0" "$([[ -f "$_MORTI_DNS_BACKUP_FILE" ]] && echo 1 || echo 0)"
+rmdir "${_MORTI_DNS_BACKUP_FILE}.tmp"
+networksetup -setdnsservers "Wi-Fi" 10.22.232.232
+: > "$TESTDIR/calls.log"
+_morti_restore_dns --after-teardown >/dev/null
+check "restore is a no-op without a baseline" "" "$(cat "$TESTDIR/calls.log")"
+
+print "\n17. VPN DNS is recorded only when it changes"
+rm -f "$_MORTI_VPN_DNS_FILE"
+: > "$TUNDNS"
+_morti_record_vpn_dns; check "1 = no tunnel to read" "1" "$?"
+printf '10.22.232.232\n' > "$TUNDNS"
+: > "$MORTI_LOG_FILE"
+_morti_record_vpn_dns; _morti_record_vpn_dns; _morti_record_vpn_dns
+check "logged once, not per call" "1" "$(grep -c 'VPN pushed DNS servers' "$MORTI_LOG_FILE")"
+printf '10.9.9.9\n' > "$TUNDNS"
+_morti_record_vpn_dns
+check "change picked up" "10.9.9.9" "$(cat "$_MORTI_VPN_DNS_FILE")"
+
+print "\n18. a live tunnel is never stripped of its DNS before a connect attempt"
+_morti_is_connected() { return 0; }
+printf '10.22.232.232\n' > "$_MORTI_VPN_DNS_FILE"
+networksetup -setdnsservers "Wi-Fi" 10.22.232.232
+: > "$TESTDIR/calls.log"
+_morti_prepare_dns_for_connect >/dev/null
+check "no networksetup writes" ""              "$(cat "$TESTDIR/calls.log")"
+check "tunnel keeps its DNS"   "10.22.232.232" "$(svc_dns 'Wi-Fi')"
+_morti_is_connected() { return 1; }
+
+print "\n19. invalid settings fall back instead of skipping cleanup"
+# (plain assignments, not prefixes: a prefix binding would not outlive the call)
+MORTI_STOP_TIMEOUT="5s"; _morti_sanitize_settings >/dev/null
+check "non-numeric timeout" "10" "$MORTI_STOP_TIMEOUT"
+MORTI_STOP_TIMEOUT=0;     _morti_sanitize_settings >/dev/null
+check "zero timeout"        "10" "$MORTI_STOP_TIMEOUT"
+MORTI_STOP_TIMEOUT=30;    _morti_sanitize_settings >/dev/null
+check "valid timeout kept"  "30" "$MORTI_STOP_TIMEOUT"
+MORTI_RESTORE_DNS="true";  _morti_sanitize_settings >/dev/null
+check "true -> 1"  "1" "$MORTI_RESTORE_DNS"
+MORTI_RESTORE_DNS="off";   _morti_sanitize_settings >/dev/null
+check "off -> 0"   "0" "$MORTI_RESTORE_DNS"
+MORTI_RESTORE_DNS="maybe"; _morti_sanitize_settings >/dev/null
+check "garbage -> enabled" "1" "$MORTI_RESTORE_DNS"
 
 print "\n───────────────────────────────\n  $pass passed, $fail failed\n"
 (( fail == 0 ))

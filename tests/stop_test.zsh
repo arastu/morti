@@ -77,5 +77,19 @@ rm -f "$_MORTI_OPENCONNECT_PIDFILE"
 MORTI_STOP_TIMEOUT=30 _morti_kill_existing >/dev/null
 check "no signals sent" "" "$(cat "$SIGNALS")"
 
+print "\n4. a bad MORTI_STOP_TIMEOUT cannot remove the grace period"
+# zsh arithmetic reads "5s" (and 0) as 0, which would mean instant SIGKILL and
+# no vpnc-script cleanup — DNS and routes would both be left behind
+_morti_list_managed_openconnect_pids() { echo "$FAKE_PID"; }
+for bad_timeout in 0 5s ""; do
+    echo 2 > "$ALIVE"      # exits shortly after SIGINT
+    : > "$SIGNALS"; : > "$MORTI_LOG_FILE"
+    echo "$FAKE_PID" > "$_MORTI_OPENCONNECT_PIDFILE"
+    MORTI_STOP_TIMEOUT="$bad_timeout"
+    _morti_kill_existing >/dev/null
+    check "MORTI_STOP_TIMEOUT='$bad_timeout' still waits" "0" "$(grep -c -- '-9 4242' "$SIGNALS")"
+    check "MORTI_STOP_TIMEOUT='$bad_timeout' warns"       "1" "$(grep -c 'not a usable timeout' "$MORTI_LOG_FILE")"
+done
+
 print "\n───────────────────────────────\n  $pass passed, $fail failed\n"
 (( fail == 0 ))

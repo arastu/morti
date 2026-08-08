@@ -197,8 +197,19 @@ morti closes that gap:
 - Clears orphaned `State:/Network/Service/utunN/*` entries left in `scutil`
 - Flags leftovers in `morti status`, fixable any time with `morti dns-restore`
 
-DNS you changed yourself is left alone: a service is only reset when it carries one of the
-addresses the VPN actually pushed. Set `MORTI_RESTORE_DNS=0` to turn the whole feature off.
+DNS you changed yourself is left alone. A service is only reset when it carries one of the
+addresses the VPN actually pushed — recorded in `~/.morti.dns.vpn` while the tunnel is up. With
+no such record there is no way to tell a leak from a deliberate change, so morti does nothing.
+
+The one exception is a service that is now empty but had DNS in the snapshot, which happens
+because the `vpnc-script` disconnect hook resets DNS to *empty* rather than to the previous
+value — silently dropping a manually configured resolver. morti only infers that immediately
+after tearing down a tunnel, or when you ask for it with `morti dns-restore`; at any other
+moment an empty service is just as likely to be your own switch back to DHCP.
+
+Set `MORTI_RESTORE_DNS=0` to turn the automatic restore off. `morti dns-restore` still works —
+an explicit request overrides the setting, since opting out of the automatic behaviour is
+exactly why you would run it by hand.
 
 ---
 
@@ -214,8 +225,8 @@ Set these before `source ~/.morti.sh` if you want to override defaults:
 | `MORTI_RETRY_DELAY` | `3` | Delay between retries |
 | `MORTI_MONITOR_INTERVAL` | `30` | Health check interval |
 | `MORTI_OPENCONNECT_PATH` | `/opt/homebrew/bin/openconnect` | OpenConnect binary path |
-| `MORTI_STOP_TIMEOUT` | `10` | Seconds to wait for a clean OpenConnect exit before `kill -9` |
-| `MORTI_RESTORE_DNS` | `1` | Save and restore DNS settings around the tunnel |
+| `MORTI_STOP_TIMEOUT` | `10` | Seconds to wait for a clean OpenConnect exit before `kill -9` (minimum 2; anything lower or non-numeric falls back to the default) |
+| `MORTI_RESTORE_DNS` | `1` | Save and restore DNS settings around the tunnel (`1/0`, `true/false`, `yes/no`, `on/off`) |
 | `MORTI_PASSWORD_CMD` | unset | Command used to fetch the VPN password |
 | `MORTI_TOTP_SECRET_CMD` | unset | Command used to fetch the raw TOTP secret |
 | `MORTI_TOTP_CMD` | unset | Command used to fetch the current OTP directly |

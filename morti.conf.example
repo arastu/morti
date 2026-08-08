@@ -42,10 +42,11 @@ MORTI_TOTP_SECRET="JBSWY3DPEHPK3PXP"
 
 # ── DNS / shutdown ────────────────────────────
 # Seconds to wait for OpenConnect to exit cleanly before force-killing it.
-# A clean exit is what lets it undo the DNS and routes it installed:
+# A clean exit is what lets it undo the DNS and routes it installed, so values
+# below 2 (or anything non-numeric) fall back to the 10s default:
 # MORTI_STOP_TIMEOUT="10"
 
 # Save your DNS settings before connecting and restore them on disconnect, so
 # the VPN's DNS servers never stay behind in System Settings. Set to 0 to
-# manage DNS yourself:
+# manage DNS yourself — `morti dns-restore` still works on demand:
 # MORTI_RESTORE_DNS="1"
