@@ -30,6 +30,10 @@ fi
 [[ -f "$HOME/.morti.monitor.pid" ]] && rm "$HOME/.morti.monitor.pid" && info "Removed ~/.morti.monitor.pid"
 [[ -f "$HOME/.morti.openconnect.pid" ]] && rm "$HOME/.morti.openconnect.pid" && info "Removed ~/.morti.openconnect.pid"
 
+# Remove DNS state files (morti stop above already restored the settings)
+[[ -f "$HOME/.morti.dns.backup" ]] && rm "$HOME/.morti.dns.backup" && info "Removed ~/.morti.dns.backup"
+[[ -f "$HOME/.morti.dns.vpn" ]] && rm "$HOME/.morti.dns.vpn" && info "Removed ~/.morti.dns.vpn"
+
 # Optionally remove config
 if [[ -f "$HOME/.morti.conf" ]]; then
   read -r -p "  Remove ~/.morti.conf (contains your credentials)? [y/N] " answer
